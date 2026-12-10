@@ -1,0 +1,483 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>边缘网关 · Wasm 插件检疫与发布台</title>
+<style>
+  :root {
+    --bg: #0e1116;
+    --panel: #161b22;
+    --panel-2: #1c232d;
+    --line: #2b3440;
+    --text: #d8e1ea;
+    --muted: #8b98a9;
+    --accent: #55b6ff;
+    --ok: #3fb950;
+    --warn: #d29922;
+    --bad: #f85149;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { padding: 18px 24px; border-bottom: 1px solid var(--line); display: flex; gap: 18px; align-items: baseline; flex-wrap: wrap; }
+  header h1 { font-size: 19px; margin: 0; letter-spacing: .3px; }
+  header .sub { color: var(--muted); font-size: 13px; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-family: var(--mono); border: 1px solid var(--line); color: var(--muted); }
+  .badge.ok { color: var(--ok); border-color: #1f5c2b; }
+  .badge.bad { color: var(--bad); border-color: #6b1d1d; }
+  .badge.warn { color: var(--warn); border-color: #5d4514; }
+  main { display: grid; grid-template-columns: minmax(340px, 420px) 1fr; gap: 18px; padding: 18px 24px 60px; }
+  @media (max-width: 980px) { main { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .panel h2 { margin: 0; padding: 12px 16px; font-size: 13px; letter-spacing: .4px; text-transform: uppercase; color: var(--muted); border-bottom: 1px solid var(--line); background: var(--panel-2); }
+  .panel .body { padding: 14px 16px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  button { font: inherit; cursor: pointer; border-radius: 7px; border: 1px solid var(--line); background: var(--panel-2); color: var(--text); padding: 8px 13px; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: #14304a; border-color: #2a6d9f; color: #c7e6ff; }
+  button.primary:hover { background: #194064; }
+  button.ghost { background: transparent; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  input, select { font: inherit; color: var(--text); background: #0d1117; border: 1px solid var(--line); border-radius: 7px; padding: 7px 9px; }
+  input[type=file] { padding: 6px; width: 100%; }
+  input:focus, button:focus-visible { outline: 2px solid #2a6d9f; outline-offset: 1px; }
+  label.field { display: grid; gap: 5px; font-size: 12px; color: var(--muted); margin-top: 10px; }
+  .samples { display: grid; gap: 6px; max-height: 360px; overflow: auto; padding-right: 4px; margin-top: 10px; }
+  .sample { display: grid; grid-template-columns: auto 1fr; gap: 9px; align-items: start; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: #121820; cursor: pointer; text-align: left; }
+  .sample:hover { border-color: #34506a; }
+  .sample[aria-current=true] { border-color: var(--accent); background: #101c28; }
+  .sample .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); margin-top: 5px; }
+  .sample .dot.ok { background: var(--ok); } .sample .dot.bad { background: var(--bad); } .sample .dot.warn { background: var(--warn); }
+  .sample .name { font-weight: 600; font-size: 12.5px; }
+  .sample .meta { color: var(--muted); font-size: 11.5px; font-family: var(--mono); }
+  .tabs { display: flex; gap: 6px; padding: 10px 16px 0; }
+  .tabs button { border-radius: 8px 8px 0 0; border-bottom-color: transparent; }
+  .tabs button[aria-selected=true] { background: var(--panel); border-color: var(--line); color: #fff; }
+  .tabpane { display: none; padding: 14px 16px; border-top: 1px solid var(--line); min-height: 240px; }
+  .tabpane.active { display: block; }
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; font-family: var(--mono); font-size: 12.5px; }
+  .kv .k { color: var(--muted); } .kv .v { word-break: break-all; }
+  table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #212a35; }
+  th { color: var(--muted); text-transform: uppercase; font-size: 10.5px; letter-spacing: .6px; font-weight: 600; }
+  td.num { text-align: right; }
+  .tag { font-size: 10.5px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--line); color: var(--muted); }
+  .tag.keep { color: var(--ok); border-color: #1f5c2b; } .tag.drop { color: var(--bad); border-color: #6b1d1d; }
+  .tag.std { color: var(--accent); border-color: #244d70; }
+  .log { font-family: var(--mono); font-size: 11.5px; color: var(--muted); max-height: 180px; overflow: auto; white-space: pre-wrap; }
+  .result { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; background: #10161d; }
+  .result.error { border-color: #6b1d1d; background: #1d1113; }
+  .result h3 { margin: 0 0 6px; font-size: 13px; }
+  .result.error h3 { color: var(--bad); }
+  .result.ok h3 { color: var(--ok); }
+  .result h3.warn { color: var(--warn); }
+  .muted { color: var(--muted); }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 760px) { .cols { grid-template-columns: 1fr; } }
+  .toast { position: fixed; right: 18px; bottom: 18px; background: #10202d; border: 1px solid #2a6d9f; color: #cfe9ff; padding: 10px 14px; border-radius: 8px; opacity: 0; transform: translateY(8px); transition: .18s; pointer-events: none; max-width: 440px; }
+  .toast.show { opacity: 1; transform: none; }
+  .toast.error { border-color: #6b1d1d; background: #1d1113; color: #ffb3ae; }
+  .spin { display: inline-block; width: 12px; height: 12px; border: 2px solid #2a6d9f; border-top-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; vertical-align: middle; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .mono { font-family: var(--mono); }
+  .small { font-size: 11.5px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Wasm 插件检疫与瘦身发布台</h1>
+  <span class="sub">严格结构解码 · 保留自定义节 · 快照切换 · 慢速下载不阻塞</span>
+  <span id="health" class="badge">连接中…</span>
+  <span style="flex:1"></span>
+  <span class="badge" id="genBadge">槽位：空</span>
+</header>
+
+<main>
+  <section class="panel">
+    <h2>输入</h2>
+    <div class="body">
+      <label class="field">上传 .wasm（≤ 64 MiB）
+        <input type="file" id="file" accept=".wasm,application/wasm,application/octet-stream">
+      </label>
+      <div class="row" style="margin-top:10px">
+        <button class="primary" id="btnQuarantine">检疫</button>
+        <button class="primary" id="btnPublish">瘦身并发布</button>
+        <button class="ghost" id="btnPublishDry">试发布</button>
+      </div>
+      <label class="field">必选导出函数（逗号分隔，类型 0）
+        <input id="required" value="run" spellcheck="false"></label>
+      <label class="field">保留自定义节名
+        <input id="retained" value="retain.edge.gateway" spellcheck="false"></label>
+      <h2 style="margin:18px -16px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);padding:10px 16px">内置样本</h2>
+      <div class="samples" id="samples" role="listbox" aria-label="内置样本"></div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>检疫报告</h2>
+    <div class="tabs" role="tablist">
+      <button role="tab" aria-selected="true" data-tab="sections">节与导出</button>
+      <button role="tab" aria-selected="false" data-tab="report">校验结果</button>
+      <button role="tab" aria-selected="false" data-tab="slot">槽位与下载</button>
+    </div>
+    <div class="tabpane active" id="pane-sections">
+      <div id="sourceInfo" class="kv"><span class="k">来源</span><span class="v muted">尚未选择</span></div>
+      <div class="spacer" style="height:12px"></div>
+      <div id="sectionsOut"><div class="muted small">选择内置样本或上传 .wasm 后点击「检疫」。</div></div>
+    </div>
+    <div class="tabpane" id="pane-report">
+      <div id="reportOut"><div class="muted small">尚无检疫结果。</div></div>
+    </div>
+    <div class="tabpane" id="pane-slot">
+      <div class="cols">
+        <div>
+          <h2 style="margin:0 0 10px;padding:0;background:none;border:0">当前槽位</h2>
+          <div id="slotOut" class="kv"><span class="k">槽位</span><span class="v muted">空</span></div>
+          <div class="row" style="margin-top:12px">
+            <a id="downloadLink" class="muted small" href="/api/slots/current/download">下载当前槽位 Wasm</a>
+          </div>
+          <div class="row" style="margin-top:8px">
+            <button id="btnReap" class="ghost">清理闲置快照</button>
+            <button id="btnRefresh" class="ghost">刷新</button>
+          </div>
+        </div>
+        <div>
+          <h2 style="margin:0 0 10px;padding:0;background:none;border:0">快照 / 在途下载</h2>
+          <div id="blobsOut" class="log">—</div>
+        </div>
+      </div>
+      <div class="spacer" style="height:14px"></div>
+      <h2 style="margin:0 0 8px;padding:0;background:none;border:0">清理日志</h2>
+      <div id="journalOut" class="log">—</div>
+    </div>
+  </section>
+</main>
+
+<div id="toast" class="toast" role="status"></div>
+
+<script>
+(function () {
+  'use strict';
+  const state = { sampleId: null, file: null, lastReport: null, samples: [] };
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const fmt = (n) => n == null ? '—' : n >= 1048576 ? (n / 1048576).toFixed(2) + ' MiB' : n >= 1024 ? (n / 1024).toFixed(1) + ' KiB' : n + ' B';
+  const hex = (n) => '0x' + Number(n).toString(16);
+
+  function toast(msg, isError) {
+    const t = $('toast');
+    t.textContent = msg;
+    t.className = 'toast show' + (isError ? ' error' : '');
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(() => { t.className = 'toast'; }, isError ? 6000 : 3000);
+  }
+
+  async function api(path, opts) {
+    const res = await fetch(path, opts);
+    let body = null;
+    const text = await res.text();
+    try { body = JSON.parse(text); } catch (_) { body = { error: text.slice(0, 200) }; }
+    if (!res.ok) {
+      const err = new Error(body.error || 'HTTP ' + res.status);
+      err.body = body;
+      err.status = res.status;
+      throw err;
+    }
+    return body;
+  }
+
+  function parseList(v) {
+    return v.split(',').map((s) => s.trim()).filter(Boolean);
+  }
+
+  function currentOpts(extra) {
+    const required = parseList($('required').value);
+    const retained = parseList($('retained').value);
+    const p = new URLSearchParams();
+    if (required.length) p.set('required', required.join(','));
+    if (retained.length) p.set('retained', retained.join(','));
+    if (state.sampleId && !state.file) p.set('sample', state.sampleId);
+    if (extra) Object.entries(extra).forEach(([k, v]) => p.set(k, v));
+    return p;
+  }
+
+  function sourceRequest(method, path, extra) {
+    const p = currentOpts(extra);
+    if (state.file) return api(path + (p.toString() ? '?' + p : ''), { method, body: state.file, headers: { 'content-type': 'application/wasm' } });
+    if (state.sampleId) return api(path + '?' + p, { method });
+    return Promise.reject(new Error('请先选择内置样本或上传 .wasm'));
+  }
+
+  function setBusy(button, busy, label) {
+    if (busy) {
+      button.dataset.label = button.textContent;
+      button.disabled = true;
+      button.innerHTML = '<span class="spin"></span> ' + esc(label || '处理中…');
+    } else {
+      button.disabled = false;
+      button.textContent = button.dataset.label || button.textContent;
+    }
+  }
+
+  function verdictBadge(v) {
+    if (v === 'accept') return '<span class="badge ok">通过 · 可发布</span>';
+    if (v === 'reject-export') return '<span class="badge warn">导出不符</span>';
+    return '<span class="badge bad">结构拒绝</span>';
+  }
+
+  // ---------- samples ----------
+  async function loadSamples() {
+    const body = await api('/api/samples');
+    state.samples = body.samples;
+    const box = $('samples');
+    box.innerHTML = '';
+    for (const s of body.samples) {
+      const kind = s.expect === 'valid' ? 'ok' : (s.expect === 'invalid' ? 'bad' : 'warn');
+      const el = document.createElement('button');
+      el.className = 'sample';
+      el.type = 'button';
+      el.setAttribute('role', 'option');
+      el.dataset.id = s.id;
+      el.innerHTML = `<span class="dot ${kind}"></span><span><span class="name">${esc(s.label)}</span><br><span class="meta">${esc(s.id)} · ${fmt(s.size)} · ${esc(s.expect)}</span></span>`;
+      el.addEventListener('click', () => selectSample(s));
+      box.appendChild(el);
+    }
+  }
+
+  function selectSample(s) {
+    state.sampleId = s.id;
+    state.file = null;
+    $('file').value = '';
+    for (const el of $('samples').querySelectorAll('.sample')) el.setAttribute('aria-current', el.dataset.id === s.id ? 'true' : 'false');
+    if (s.requiredNames && s.requiredNames.length) $('required').value = s.requiredNames.join(',');
+    $('retained').value = (s.retained || []).join(',');
+    runQuarantine();
+  }
+
+  async function runQuarantine() {
+    const btn = $('btnQuarantine');
+    setBusy(btn, true, '检疫中…');
+    try {
+      if (state.file) {
+        const body = await api('/api/bench?' + currentOpts().toString(), {
+          method: 'POST', body: state.file, headers: { 'content-type': 'application/wasm' },
+        });
+        renderReport(body);
+        toast('检疫完成：' + body.verdict);
+      } else if (state.sampleId) {
+        const body = await api('/api/quarantine/' + encodeURIComponent(state.sampleId) + '?' + currentOpts().toString(), { method: 'POST' });
+        renderReport(body);
+        toast('检疫完成：' + body.verdict);
+      } else {
+        throw new Error('请先选择内置样本或上传 .wasm');
+      }
+    } catch (err) {
+      renderError(err);
+    } finally {
+      setBusy(btn, false);
+    }
+  }
+
+  function renderError(err) {
+    const out = $('reportOut');
+    state.lastReport = null;
+    out.innerHTML = `<div class="result error"><h3>请求失败</h3><div class="small mono">${esc(err.message)}</div>` +
+      (err.body && err.body.offset != null ? `<div class="small mono">字节偏移：${hex(err.body.offset)} (${err.body.offset})</div>` : '') + '</div>';
+    switchTab('report');
+    toast(err.message, true);
+  }
+
+  function renderReport(body) {
+    state.lastReport = body;
+    renderSource(body);
+    renderSections(body);
+    renderValidation(body);
+    updateSlotBadge();
+  }
+
+  function renderSource(body) {
+    $('sourceInfo').innerHTML = [
+      ['来源', body.sourceName],
+      ['大小', fmt(body.size) + ' (' + body.size + ' 字节)'],
+      ['SHA-256', body.sha256],
+      ['解码耗时', (body.decodeMs != null ? body.decodeMs.toFixed(2) : '—') + ' ms'],
+      ['判定', verdictBadge(body.verdict)],
+    ].map(([k, v]) => `<span class="k">${esc(k)}</span><span class="v">${esc(v)}</span>`).join('');
+  }
+
+  function renderSections(body) {
+    const a = body.analysis;
+    if (!a) {
+      $('sectionsOut').innerHTML = `<div class="result error"><h3>无法解码</h3><div class="mono small">${esc(body.failure ? body.failure.error : '解析失败')}</div>` +
+        (body.failure ? `<div class="mono small">字节偏移 ${hex(body.failure.offset)} (${body.failure.offset})</div>` : '') + '</div>';
+      return;
+    }
+    const rows = a.sections.map((s) => {
+      const label = s.id === 0 ? 'custom' : s.label;
+      const name = s.name ? esc(s.name) : '<span class="muted">—</span>';
+      const tag = s.id === 0
+        ? (s.label === 'custom-retained' ? '<span class="tag keep">保留</span>' : '<span class="tag drop">剔除</span>')
+        : '<span class="tag std">标准</span>';
+      return `<tr><td class="num">${s.id}</td><td>${esc(label)}</td><td>${name}</td><td>${tag}</td><td class="num">${hex(s.offset)}</td><td class="num">${fmt(s.size)}</td></tr>`;
+    }).join('');
+    const exRows = a.exports.map((e) => {
+      const req = body.requiredNames.includes(e.name);
+      return `<tr><td>${esc(e.name)}</td><td class="num">${e.kind}${req ? ' <span class="tag keep">必选</span>' : ''}</td><td class="num">${e.index}</td><td class="num">${hex(e.offset)}</td></tr>`;
+    }).join('');
+    $('sectionsOut').innerHTML = `
+      <h2 style="margin:0 0 8px;padding:0;background:none;border:0">节（共 ${a.sections.length} 个）</h2>
+      <table><thead><tr><th>ID</th><th>类型</th><th>名称</th><th>发布处置</th><th>偏移</th><th>大小</th></tr></thead><tbody>${rows}</tbody></table>
+      <div style="height:16px"></div>
+      <h2 style="margin:0 0 8px;padding:0;background:none;border:0">导出（${body.exportCount} 项${a.exportCount > a.exports.length ? '，仅显示前 ' + a.exports.length : ''}）</h2>
+      <table><thead><tr><th>名称</th><th>类型</th><th>索引</th><th>偏移</th></tr></thead><tbody>${exRows || '<tr><td colspan="4" class="muted">无导出</td></tr>'}</tbody></table>`;
+  }
+
+  function renderValidation(body) {
+    const out = $('reportOut');
+    const f = body.failure;
+    if (f) {
+      out.innerHTML = `<div class="result ${body.verdict === 'reject-export' ? '' : 'error'}">` +
+        `<h3 class="${body.verdict === 'reject-export' ? 'warn' : ''}">${body.verdict === 'reject-export' ? '导出校验未通过' : '结构校验未通过'}</h3>` +
+        `<div class="kv"><span class="k">字节偏移</span><span class="v">${hex(f.offset)} (${f.offset})</span>` +
+        `<span class="k">原因</span><span class="v">${esc(f.error)}</span>` +
+        `<span class="k">进程</span><span class="v">存活（错误已隔离，槽位未变更）</span></div></div>` +
+        `<div class="spacer" style="height:12px"></div><div class="muted small">该模块不会被发布；当前槽位与在途下载保持原快照。</div>`;
+      switchTab('report');
+      return;
+    }
+    const req = body.requiredNames.map((n) => `<span class="tag keep">${esc(n)}</span>`).join(' ') || '<span class="muted">（无）</span>';
+    const ret = body.retained.map((n) => `<span class="tag keep">${esc(n)}</span>`).join(' ') || '<span class="muted">（无）</span>';
+    out.innerHTML = `<div class="result ok"><h3>结构合法，可发布</h3>` +
+      `<div class="kv"><span class="k">判定</span><span class="v">${verdictBadge(body.verdict)}</span>` +
+      `<span class="k">必选导出</span><span class="v">${req}</span>` +
+      `<span class="k">保留自定义节</span><span class="v">${ret}</span>` +
+      `<span class="k">标准节 1..11</span><span class="v">${body.analysis ? body.analysis.standard.length + ' 个' : '—'}</span>` +
+      `<span class="k">自定义节</span><span class="v">${body.analysis ? body.analysis.custom.length + ' 个' : '—'}</span>` +
+      `<span class="k">峰值 RSS 增量</span><span class="v">${fmt(body.peakRssDelta || 0)}</span></div></div>` +
+      `<div class="spacer" style="height:10px"></div><div class="muted small">发布时仅保留上述自定义节，其余自定义节剔除；标准节与命中的自定义节按原序、原字节保留。</div>`;
+  }
+
+  // ---------- publish ----------
+  async function publish(dryRun) {
+    const btn = dryRun ? $('btnPublishDry') : $('btnPublish');
+    setBusy(btn, true, dryRun ? '试发布…' : '发布中…');
+    try {
+      const body = await sourceRequest('POST', '/api/publish', dryRun ? { dryRun: '1' } : null);
+      if (dryRun) {
+        toast('试发布通过：瘦身后 ' + fmt(body.size) + '，剔除 ' + body.droppedCustomSections.length + ' 个自定义节');
+        showPublishDetail(body, true);
+      } else {
+        toast('已发布 generation ' + body.generation + '，大小 ' + fmt(body.size));
+        showPublishDetail(body, false);
+        refreshSlot();
+      }
+      switchTab('slot');
+    } catch (err) {
+      renderError(err);
+      refreshSlot();
+    } finally {
+      setBusy(btn, false);
+    }
+  }
+
+  function showPublishDetail(body, dry) {
+    const dropped = body.droppedCustomSections.map((n) => `<span class="tag drop">${esc(n)}</span>`).join(' ') || '<span class="muted">（无）</span>';
+    const kept = body.keptCustomSections.map((n) => `<span class="tag keep">${esc(n)}</span>`).join(' ') || '<span class="muted">（无）</span>';
+    const ex = body.exports.map((e) => `<span class="mono">${esc(e.name)}</span><span class="muted">(kind ${e.kind})</span>`).join('，');
+    $('slotOut').innerHTML = `<div class="result ok" style="grid-column:1/-1"><h3>${dry ? '试发布结果（未改动槽位）' : '发布成功'}</h3>` +
+      `<div class="kv"><span class="k">源大小</span><span class="v">${fmt(body.sourceSize)}</span>` +
+      `<span class="k">输出大小</span><span class="v">${fmt(body.size)} (${body.size} 字节)</span>` +
+      `<span class="k">SHA-256</span><span class="v">${esc(body.sha256)}</span>` +
+      `<span class="k">导出</span><span class="v">${ex}</span>` +
+      `<span class="k">保留自定义节</span><span class="v">${kept}</span>` +
+      `<span class="k">剔除自定义节</span><span class="v">${dropped}</span></div></div>`;
+  }
+
+  // ---------- slot ----------
+  async function refreshSlot() {
+    try {
+      const body = await api('/api/state');
+      const s = body.slot;
+      if (s) {
+        $('slotOut').innerHTML = [
+          ['generation', s.generation],
+          ['大小', fmt(s.size)],
+          ['SHA-256', s.sha256],
+          ['导出', s.exports.map((e) => e.name + '(k' + e.kind + ')').join(', ')],
+          ['保留自定义节', s.retained.join(', ') || '—'],
+          ['发布于', new Date(s.publishedAt).toLocaleTimeString()],
+          ['在途下载', s.openRequests],
+        ].map(([k, v]) => `<span class="k">${esc(k)}</span><span class="v">${esc(v)}</span>`).join('');
+        $('downloadLink').textContent = '下载 generation ' + s.generation + '（' + fmt(s.size) + '）';
+      } else {
+        $('slotOut').innerHTML = '<span class="k">槽位</span><span class="v muted">空</span>';
+      }
+      $('blobsOut').textContent = body.blobs.length
+        ? body.blobs.map((b) => `${b.id} gen=${b.generation} refs=${b.refs} retired=${b.retired} file=${b.fileExists ? 'on-disk' : 'gone'} size=${fmt(b.size)}`).join('\n')
+        : '无快照';
+      $('journalOut').textContent = body.journal.length
+        ? body.journal.map((j) => `${new Date(j.at).toLocaleTimeString()} ${JSON.stringify(j.event ? j : j)}`).join('\n')
+        : '无事件';
+      updateSlotBadge(s);
+    } catch (err) {
+      $('health').textContent = '离线';
+      $('health').className = 'badge bad';
+    }
+  }
+
+  function updateSlotBadge(s) {
+    const b = $('genBadge');
+    if (!s) { b.textContent = '槽位：空'; b.className = 'badge'; return; }
+    b.textContent = '槽位 gen ' + s.generation + ' · ' + fmt(s.size);
+    b.className = 'badge ok';
+  }
+
+  async function reap() {
+    try {
+      const body = await api('/api/admin/reap', { method: 'POST' });
+      toast('已清理闲置快照，剩余 ' + body.blobs.length + ' 个');
+      refreshSlot();
+    } catch (err) { toast(err.message, true); }
+  }
+
+  async function health() {
+    try {
+      const h = await api('/api/health');
+      $('health').textContent = '在线 · ' + h.uptime + 's';
+      $('health').className = 'badge ok';
+    } catch (_) {
+      $('health').textContent = '离线';
+      $('health').className = 'badge bad';
+    }
+  }
+
+  // ---------- tabs / wiring ----------
+  function switchTab(name) {
+    for (const b of document.querySelectorAll('.tabs button')) b.setAttribute('aria-selected', b.dataset.tab === name ? 'true' : 'false');
+    for (const p of document.querySelectorAll('.tabpane')) p.classList.toggle('active', p.id === 'pane-' + name);
+  }
+
+  for (const b of document.querySelectorAll('.tabs button')) b.addEventListener('click', () => switchTab(b.dataset.tab));
+  $('file').addEventListener('change', () => {
+    state.file = $('file').files[0] || null;
+    state.sampleId = null;
+    for (const el of $('samples').querySelectorAll('.sample')) el.setAttribute('aria-current', 'false');
+    if (state.file) { $('sourceInfo').innerHTML = `<span class="k">来源</span><span class="v">上传 ${esc(state.file.name)}（${fmt(state.file.size)}）</span>`; }
+  });
+  $('btnQuarantine').addEventListener('click', runQuarantine);
+  $('btnPublish').addEventListener('click', () => publish(false));
+  $('btnPublishDry').addEventListener('click', () => publish(true));
+  $('btnReap').addEventListener('click', reap);
+  $('btnRefresh').addEventListener('click', refreshSlot);
+
+  loadSamples().then(() => { if (state.samples.length) selectSample(state.samples[0]); }).catch((e) => toast(e.message, true));
+  health();
+  refreshSlot();
+  setInterval(refreshSlot, 4000);
+  setInterval(health, 15000);
+}());
+</script>
+</body>
+</html>
