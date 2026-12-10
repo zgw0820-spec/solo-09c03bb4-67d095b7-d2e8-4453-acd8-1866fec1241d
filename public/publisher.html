@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>边缘网关 · Wasm 插件检疫与发布台</title>
+<title>边缘网关 · Wasm 插件检疫、瘦身与规则包派生发布台</title>
 <style>
   :root {
     --bg: #0e1116;
@@ -82,12 +82,15 @@
   @keyframes spin { to { transform: rotate(360deg); } }
   .mono { font-family: var(--mono); }
   .small { font-size: 11.5px; }
+  a.buttonlike { display: inline-block; text-decoration: none; border-radius: 7px; border: 1px solid #2a6d9f; background: #14304a; color: #c7e6ff; padding: 8px 13px; font-size: 14px; }
+  a.buttonlike:hover { background: #194064; }
+  .drv-bind code { font-family: var(--mono); }
 </style>
 </head>
 <body>
 <header>
-  <h1>Wasm 插件检疫与瘦身发布台</h1>
-  <span class="sub">严格结构解码 · 保留自定义节 · 快照切换 · 慢速下载不阻塞</span>
+  <h1>Wasm 插件检疫、瘦身与规则包派生发布台</h1>
+  <span class="sub">严格结构解码 · 自定义节保留 · 快照切换 · 本地规则包外科式写入线性内存 · 慢速下载不阻塞</span>
   <span id="health" class="badge">连接中…</span>
   <span style="flex:1"></span>
   <span class="badge" id="genBadge">槽位：空</span>
@@ -119,6 +122,7 @@
     <div class="tabs" role="tablist">
       <button role="tab" aria-selected="true" data-tab="sections">节与导出</button>
       <button role="tab" aria-selected="false" data-tab="report">校验结果</button>
+      <button role="tab" aria-selected="false" data-tab="derive">规则包派生</button>
       <button role="tab" aria-selected="false" data-tab="slot">槽位与下载</button>
     </div>
     <div class="tabpane active" id="pane-sections">
@@ -128,6 +132,45 @@
     </div>
     <div class="tabpane" id="pane-report">
       <div id="reportOut"><div class="muted small">尚无检疫结果。</div></div>
+    </div>
+    <div class="tabpane" id="pane-derive">
+      <div class="result">
+        <h3>本地规则包写入插件线性内存 · 派生包</h3>
+        <div class="muted small" style="margin-bottom:8px">
+          选择基座来源（在槽快照 / 上传模块 / 内置合法、畸形、截断样本），填写<strong>两个不同名</strong>的地址与长度全局导出、非负偏移并上传规则包载荷。
+          服务端仅外科式改写节 5（按 64 KiB 扩初页）、节 6（追加两个不可变 i32.const 全局，5 字节 s32 LEB）、节 7（追加两个类型 3 导出）与节 11（追加数据段），其余字节不变；
+          成功后展示页数、绑定值与数据段，并提供流式下载。违规或截断返回字节偏移/原因且不发送附件。
+        </div>
+        <label class="field">基座来源
+          <select id="drvSource">
+            <option value="slot">在槽快照（当前发布 generation）</option>
+            <option value="sample" selected>内置样本（含合法 / 畸形 / 截断）</option>
+            <option value="upload">上传模块 .wasm</option>
+          </select>
+        </label>
+        <label class="field" id="drvSampleWrap">内置基座样本
+          <select id="drvSample"></select>
+        </label>
+        <label class="field" id="drvBaseWrap" style="display:none">上传基座模块（≤ 64 MiB）
+          <input type="file" id="drvBaseFile" accept=".wasm,application/wasm,application/octet-stream">
+        </label>
+        <div class="row" style="margin-top:6px">
+          <label class="field" style="flex:1;min-width:170px">地址导出名称（kind=3 → 地址全局）
+            <input id="drvAddrName" value="rule_addr" spellcheck="false" autocomplete="off"></label>
+          <label class="field" style="flex:1;min-width:170px">长度导出名称（kind=3 → 长度全局）
+            <input id="drvLenName" value="rule_len" spellcheck="false" autocomplete="off"></label>
+          <label class="field" style="width:140px">非负偏移（字节）
+            <input id="drvOffset" value="4096" inputmode="numeric" spellcheck="false"></label>
+        </div>
+        <label class="field">规则包载荷（本地文件，任意字节，≤ 64 MiB）
+          <input type="file" id="drvPayload">
+        </label>
+        <div class="row" style="margin-top:12px">
+          <button class="primary" id="btnDerive">生成派生包报告</button>
+          <a id="drvDownloadLink" class="buttonlike" style="display:none" href="#" download>⬇ 流式下载派生包</a>
+        </div>
+      </div>
+      <div id="drvOut" style="margin-top:14px"><div class="muted small">填写参数后点击「生成派生包报告」。派生快照带引用锁，慢速下载不阻塞槽位切换与回收。</div></div>
     </div>
     <div class="tabpane" id="pane-slot">
       <div class="cols">
@@ -453,6 +496,131 @@
     }
   }
 
+  // ---------- rule package derivation (规则包派生) ----------
+  const drvState = { samples: [] };
+
+  async function loadDeriveSamples() {
+    const body = await api('/api/samples');
+    drvState.samples = body.samples;
+    const sel = $('drvSample');
+    sel.innerHTML = body.samples.map((s) => {
+      const mark = s.injectable ? ' ✓合规基座' : '';
+      return `<option value="${esc(s.id)}">${esc(s.id)} · ${esc(s.label)} · ${esc(s.expect)}${mark}</option>`;
+    }).join('');
+    if (body.samples.some((s) => s.id === 'rule-base')) sel.value = 'rule-base';
+  }
+
+  function syncDrvSource() {
+    const v = $('drvSource').value;
+    $('drvSampleWrap').style.display = v === 'sample' ? '' : 'none';
+    $('drvBaseWrap').style.display = v === 'upload' ? '' : 'none';
+  }
+
+  function renderDeriveError(err) {
+    const body = err.body || {};
+    const off = body.offset != null
+      ? `<span class="k">字节偏移</span><span class="v">${hex(body.offset)} (${body.offset})</span>` : '';
+    $('drvOut').innerHTML = `<div class="result error"><h3>派生被拒绝 · 未发送附件</h3>
+      <div class="kv">${off}<span class="k">原因</span><span class="v">${esc(err.message)}</span></div>
+      <div class="muted small" style="margin-top:8px">进程存活，原槽位与检疫/发布接口不受影响；可修正参数或更换基座后重试。</div></div>`;
+    toast(err.message, true);
+  }
+
+  function renderDerive(body) {
+    const p = body.pages || {};
+    const binds = body.binds || [];
+    const segs = body.segments || [];
+    const bindRows = binds.map((b) => `<tr>
+      <td>${esc(b.exportName)}</td><td class="num">${b.exportKind}（全局）</td><td class="num">${b.globalIndex}</td>
+      <td>${esc(b.globalType)}${b.mutable ? ' · var' : ' · const'}</td>
+      <td class="num">${b.value} <span class="muted">(${hex(b.value)})</span></td>
+      <td class="mono">${esc(b.encoding)}</td></tr>`).join('');
+    const segRows = segs.map((s) => `<tr>
+      <td class="num">${s.index}</td>
+      <td>${s.kind === 'rule-package' ? '<span class="tag keep">新规则段</span>' : '<span class="tag std">原段</span>'}</td>
+      <td class="num">${s.memory == null ? 'passive' : s.memory}</td>
+      <td class="num">${s.offset == null ? '—' : hex(s.offset)}</td>
+      <td class="num">${fmt(s.length)}</td>
+      <td class="num">${s.end == null ? '—' : hex(s.end)}</td></tr>`).join('');
+    const maxTxt = p.declaredMax == null ? `无 max（硬顶 ${p.hardMax} 页）` : `声明上限 ${p.declaredMax} 页`;
+    $('drvOut').innerHTML = `
+      <div class="result ok"><h3>派生包已生成 · 两导出已绑定 · 可流式下载</h3>
+        <div class="kv">
+          <span class="k">基座来源</span><span class="v">${esc(body.source ? body.source.name : '?')} · ${fmt(body.source ? body.source.size : 0)}</span>
+          <span class="k">页数（64 KiB/页）</span><span class="v">初页 ${p.before} → 派生初页 <strong>${p.after}</strong>（新增 ${p.addedPages} 页；${maxTxt}）${p.expanded ? ' <span class="tag warn">已扩初页</span>' : ''}</span>
+          <span class="k">派生大小</span><span class="v">${fmt(body.size)} (${body.size} 字节)</span>
+          <span class="k">SHA-256</span><span class="v">${esc(body.sha256)}</span>
+          <span class="k">数据节</span><span class="v">原 ${body.dataSection ? body.dataSection.originalCount : '?'} 段 + 新 1 段；节体 ${body.dataSection ? fmt(body.dataSection.bodySize) : '?'} / 32 MiB</span>
+        </div>
+      </div>
+      <div style="height:14px"></div>
+      <h2 style="margin:0 0 8px;padding:0;background:none;border:0">绑定值（节 6 不可变 i32.const 全局，5 字节 s32 LEB；节 7 类型 3 导出）</h2>
+      <table><thead><tr><th>导出名</th><th>导出类型</th><th>全局索引</th><th>全局</th><th>绑定值</th><th>5 字节 LEB</th></tr></thead><tbody>${bindRows}</tbody></table>
+      <div style="height:14px"></div>
+      <h2 style="margin:0 0 8px;padding:0;background:none;border:0">数据段（非空段禁重叠；原段字节不变）</h2>
+      <table><thead><tr><th>#</th><th>归属</th><th>内存</th><th>偏移</th><th>长度</th><th>结束</th></tr></thead><tbody>${segRows}</tbody></table>`;
+    const link = $('drvDownloadLink');
+    if (body.derived && body.derived.downloadUrl) {
+      link.href = body.derived.downloadUrl;
+      link.setAttribute('download', body.derived.filename || 'derived-rule-package.wasm');
+      link.textContent = '⬇ 流式下载派生包：' + (body.derived.filename || 'derived.wasm') + '（' + fmt(body.size) + '）';
+      link.style.display = 'inline-block';
+    }
+  }
+
+  async function runDerive() {
+    const btn = $('btnDerive');
+    setBusy(btn, true, '派生中…');
+    try {
+      const payloadFile = $('drvPayload').files[0];
+      if (!payloadFile) throw new Error('请选择规则包载荷文件');
+      const addrName = $('drvAddrName').value.trim();
+      const lenName = $('drvLenName').value.trim();
+      if (!addrName || !lenName) throw new Error('请填写地址与长度两个导出名称');
+      if (addrName === lenName) throw new Error('地址与长度导出名称必须不同');
+      const offset = $('drvOffset').value.trim() || '0';
+      if (!/^(0x[0-9a-fA-F]+|\d+)$/.test(offset)) throw new Error('偏移必须是非负整数（十进制或 0x 十六进制）');
+
+      // 1) stream the payload to a locked payload id
+      const upRes = await fetch('/api/derive/payload', {
+        method: 'POST', body: payloadFile, headers: { 'content-type': 'application/octet-stream' },
+      });
+      const upBody = await upRes.json().catch(() => ({}));
+      if (!upRes.ok) {
+        throw Object.assign(new Error(upBody.reason || upBody.error || ('载荷上传失败 HTTP ' + upRes.status)), { body: upBody });
+      }
+
+      // 2) derive against the chosen base source
+      const src = $('drvSource').value;
+      const params = new URLSearchParams({ addrName, lenName, offset, payloadId: upBody.payloadId });
+      const opts = { method: 'POST' };
+      if (src === 'slot') {
+        params.set('source', 'slot');
+      } else if (src === 'sample') {
+        params.set('source', 'sample');
+        params.set('sample', $('drvSample').value);
+      } else {
+        const baseFile = $('drvBaseFile').files[0];
+        if (!baseFile) throw new Error('请选择要上传的基座模块 .wasm');
+        opts.body = baseFile;
+        opts.headers = { 'content-type': 'application/wasm' };
+      }
+      const res = await fetch('/api/derive?' + params.toString(), opts);
+      const body = await res.json().catch(() => null);
+      if (!res.ok || !body || body.ok === false) {
+        throw Object.assign(new Error((body && (body.reason || body.error)) || ('派生失败 HTTP ' + res.status)), { body });
+      }
+      renderDerive(body);
+      switchTab('derive');
+      toast('派生包已生成：' + fmt(body.size) + '，初页 ' + body.pages.before + ' → ' + body.pages.after);
+    } catch (err) {
+      renderDeriveError(err);
+      switchTab('derive');
+    } finally {
+      setBusy(btn, false);
+    }
+  }
+
   // ---------- tabs / wiring ----------
   function switchTab(name) {
     for (const b of document.querySelectorAll('.tabs button')) b.setAttribute('aria-selected', b.dataset.tab === name ? 'true' : 'false');
@@ -471,8 +639,12 @@
   $('btnPublishDry').addEventListener('click', () => publish(true));
   $('btnReap').addEventListener('click', reap);
   $('btnRefresh').addEventListener('click', refreshSlot);
+  $('btnDerive').addEventListener('click', runDerive);
+  $('drvSource').addEventListener('change', syncDrvSource);
+  syncDrvSource();
 
   loadSamples().then(() => { if (state.samples.length) selectSample(state.samples[0]); }).catch((e) => toast(e.message, true));
+  loadDeriveSamples().catch((e) => toast(e.message, true));
   health();
   refreshSlot();
   setInterval(refreshSlot, 4000);
